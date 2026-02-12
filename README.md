@@ -27,7 +27,6 @@ Multiple Thymer organizations can connect simultaneously (e.g., personal.thymer.
 ## Building
 
 ```bash
-cd utils/cli
 go build -o thymercli .
 ```
 
