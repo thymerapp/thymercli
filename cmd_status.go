@@ -9,7 +9,7 @@ import (
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
-	Short: "Show server status and connected organizations",
+	Short: "Show cli server status and connected organizations",
 	Run: func(cmd *cobra.Command, args []string) {
 		text, err := callTool(bridgePort, "list_connected_organizations", map[string]interface{}{})
 		if err != nil {
@@ -40,7 +40,7 @@ var statusCmd = &cobra.Command{
 		}
 
 		fmt.Println()
-		fmt.Println(styleHeader.Render("  Server Status"))
+		fmt.Println(styleHeader.Render("  Thymer CLI Server Status"))
 		fmt.Println()
 		printOK(fmt.Sprintf("Running on port %d", bridgePort))
 		fmt.Println()

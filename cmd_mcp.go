@@ -269,18 +269,18 @@ func splitLines(s string) []string {
 }
 
 // Run a single sync cycle: call export_workspace_markdown and write/move files
-func (fs *FileSyncer) sync(hostname string) error {
-	workspaces, err := discoverWorkspaces(hostname)
+func (fs *FileSyncer) sync(orgKey string) error {
+	workspaces, err := discoverWorkspaces(orgKey)
 	if err != nil {
 		return fmt.Errorf("failed to discover workspaces: %v", err)
 	}
 
 	if verbose {
-		log.Printf("[mdmirror] Discovered %d workspace(s) for %s", len(workspaces), hostname)
+		log.Printf("[mdmirror] Discovered %d workspace(s) for %s", len(workspaces), orgKey)
 	}
 
 	for _, ws := range workspaces {
-		if err := fs.syncWorkspace(hostname, ws); err != nil {
+		if err := fs.syncWorkspace(orgKey, ws); err != nil {
 			// Don't log access-denied errors — just skip workspaces we can't access
 			if strings.Contains(err.Error(), "access") || strings.Contains(err.Error(), "disabled") {
 				if verbose {
@@ -295,7 +295,7 @@ func (fs *FileSyncer) sync(hostname string) error {
 }
 
 // Sync a single workspace into its own subdirectory under the sync root
-func (fs *FileSyncer) syncWorkspace(hostname string, ws WorkspaceInfo) error {
+func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
 	wsDirName := workspaceDirName(ws.Name, ws.GUID)
 	wsDir := filepath.Join(fs.dir, wsDirName)
 	if !isPathWithinDir(fs.dir, wsDir) {
@@ -314,7 +314,7 @@ func (fs *FileSyncer) syncWorkspace(hostname string, ws WorkspaceInfo) error {
 		log.Printf("[mdmirror] Syncing workspace %s (%s) → %s/ (%d known files)", ws.Name, ws.GUID, wsDirName, len(knownCopy))
 	}
 
-	respBytes, err := callBrowserTool(hostname, "_internal_export_workspace_markdown", map[string]interface{}{
+	respBytes, err := callBrowserTool(orgKey, "_internal_export_workspace_markdown", map[string]interface{}{
 		"workspace":   ws.GUID,
 		"known_files": knownCopy,
 	})
@@ -446,10 +446,10 @@ func findFileByGuidInDir(dir string, guid string) string {
 }
 
 // runSync executes a sync while holding the syncMu to prevent concurrent runs.
-func (fs *FileSyncer) runSync(hostname string) error {
+func (fs *FileSyncer) runSync(orgKey string) error {
 	fs.syncMu.Lock()
 	defer fs.syncMu.Unlock()
-	return fs.sync(hostname)
+	return fs.sync(orgKey)
 }
 
 // triggerSync requests an immediate sync and waits for it to complete.
@@ -469,8 +469,8 @@ func (fs *FileSyncer) triggerSync() error {
 }
 
 // Start periodic sync for an organization
-func (fs *FileSyncer) startSync(hostname string) {
-	log.Printf("[mdmirror] Starting file sync to %s for org %s", fs.dir, hostname)
+func (fs *FileSyncer) startSync(orgKey string) {
+	log.Printf("[mdmirror] Starting file sync to %s for org %s", fs.dir, orgKey)
 
 	time.Sleep(2 * time.Second)
 
@@ -479,12 +479,12 @@ func (fs *FileSyncer) startSync(hostname string) {
 
 	doSync := func() {
 		bridge.mu.RLock()
-		_, connected := bridge.orgs[hostname]
+		_, connected := bridge.orgs[orgKey]
 		bridge.mu.RUnlock()
 		if !connected {
 			return
 		}
-		if err := fs.runSync(hostname); err != nil {
+		if err := fs.runSync(orgKey); err != nil {
 			log.Printf("[mdmirror] Error: %v", err)
 		}
 	}
@@ -493,10 +493,10 @@ func (fs *FileSyncer) startSync(hostname string) {
 
 	for {
 		bridge.mu.RLock()
-		_, connected := bridge.orgs[hostname]
+		_, connected := bridge.orgs[orgKey]
 		bridge.mu.RUnlock()
 		if !connected {
-			log.Printf("[mdmirror] Org %s disconnected, stopping sync", hostname)
+			log.Printf("[mdmirror] Org %s disconnected, stopping sync", orgKey)
 			return
 		}
 
@@ -505,13 +505,13 @@ func (fs *FileSyncer) startSync(hostname string) {
 			doSync()
 		case resultCh := <-fs.triggerCh:
 			bridge.mu.RLock()
-			_, connected := bridge.orgs[hostname]
+			_, connected := bridge.orgs[orgKey]
 			bridge.mu.RUnlock()
 			if !connected {
 				resultCh <- fmt.Errorf("organization disconnected")
 				return
 			}
-			err := fs.runSync(hostname)
+			err := fs.runSync(orgKey)
 			resultCh <- err
 			ticker.Reset(time.Duration(syncIntervalSec) * time.Second)
 		}
@@ -565,22 +565,23 @@ func handleBrowserWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadDeadline(time.Time{})
 
 	var hello BrowserHello
-	if err := json.Unmarshal(message, &hello); err != nil || hello.Type != "hello" || hello.Hostname == "" {
+	if err := json.Unmarshal(message, &hello); err != nil || hello.Type != "hello" || hello.FullURL == "" {
 		log.Printf("Invalid hello message: %v", err)
 		conn.Close()
 		return
 	}
 
+	orgKey := hello.FullURL // e.g. "acme.thymer.com" — unique per organization
 	hostname := hello.Hostname
 	fullURL := hello.FullURL
 	orgID := hello.OrgID
 
 	bridge.mu.Lock()
-	if existing, ok := bridge.orgs[hostname]; ok {
-		log.Printf("Replacing existing connection for org: %s", hostname)
+	if existing, ok := bridge.orgs[orgKey]; ok {
+		log.Printf("Replacing existing connection for org: %s", fullURL)
 		existing.Conn.Close()
 	}
-	bridge.orgs[hostname] = &OrgConnection{
+	bridge.orgs[orgKey] = &OrgConnection{
 		Conn:     conn,
 		Hostname: hostname,
 		FullURL:  fullURL,
@@ -588,17 +589,17 @@ func handleBrowserWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	bridge.mu.Unlock()
 
-	log.Printf("Organization connected: %s (%s, id: %s)", hostname, fullURL, orgID)
+	log.Printf("Organization connected: %s (id: %s)", fullURL, orgID)
 
 	if fileSyncer != nil {
-		go fileSyncer.startSync(hostname)
+		go fileSyncer.startSync(orgKey)
 	}
 
 	defer func() {
 		bridge.mu.Lock()
-		if org, ok := bridge.orgs[hostname]; ok && org.Conn == conn {
-			delete(bridge.orgs, hostname)
-			log.Printf("Organization disconnected: %s", hostname)
+		if org, ok := bridge.orgs[orgKey]; ok && org.Conn == conn {
+			delete(bridge.orgs, orgKey)
+			log.Printf("Organization disconnected: %s", fullURL)
 		}
 		bridge.mu.Unlock()
 		conn.Close()
@@ -608,14 +609,14 @@ func handleBrowserWebSocket(w http.ResponseWriter, r *http.Request) {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("WebSocket read error for %s: %v", hostname, err)
+				log.Printf("WebSocket read error for %s: %v", fullURL, err)
 			}
 			break
 		}
 
 		var resp JSONRPCResponse
 		if err := json.Unmarshal(message, &resp); err != nil {
-			log.Printf("Failed to parse browser response from %s: %v", hostname, err)
+			log.Printf("Failed to parse browser response from %s: %v", fullURL, err)
 			continue
 		}
 
@@ -642,13 +643,13 @@ func handleBrowserWebSocket(w http.ResponseWriter, r *http.Request) {
 // --- WebSocket helpers ---
 
 // Forward a tool call with a custom timeout
-func forwardToOrgWithTimeout(hostname string, req *JSONRPCRequest, timeout time.Duration) (json.RawMessage, error) {
+func forwardToOrgWithTimeout(orgKey string, req *JSONRPCRequest, timeout time.Duration) (json.RawMessage, error) {
 	bridge.mu.RLock()
-	org, ok := bridge.orgs[hostname]
+	org, ok := bridge.orgs[orgKey]
 	bridge.mu.RUnlock()
 
 	if !ok {
-		return nil, fmt.Errorf("organization '%s' is not connected", hostname)
+		return nil, fmt.Errorf("organization '%s' is not connected", orgKey)
 	}
 
 	responseChan := make(chan json.RawMessage, 1)
@@ -688,12 +689,12 @@ func forwardToOrgWithTimeout(hostname string, req *JSONRPCRequest, timeout time.
 		bridge.mu.Lock()
 		delete(bridge.pendingCalls, callID)
 		bridge.mu.Unlock()
-		return nil, fmt.Errorf("timeout waiting for response from %s", hostname)
+		return nil, fmt.Errorf("timeout waiting for response from %s", orgKey)
 	}
 }
 
 // Call a tool on the browser side and return the raw JSON-RPC response.
-func callBrowserTool(hostname string, toolName string, args map[string]interface{}) (json.RawMessage, error) {
+func callBrowserTool(orgKey string, toolName string, args map[string]interface{}) (json.RawMessage, error) {
 	params := ToolCallParams{
 		Name:      toolName,
 		Arguments: args,
@@ -704,7 +705,7 @@ func callBrowserTool(hostname string, toolName string, args map[string]interface
 		Method:  "tools/call",
 		Params:  paramsBytes,
 	}
-	return forwardToOrgWithTimeout(hostname, req, 120*time.Second)
+	return forwardToOrgWithTimeout(orgKey, req, 120*time.Second)
 }
 
 // Parse a tool call response into the text content string
@@ -731,8 +732,8 @@ func parseToolResultText(respBytes json.RawMessage) (string, error) {
 }
 
 // Discover available workspaces from the browser
-func discoverWorkspaces(hostname string) ([]WorkspaceInfo, error) {
-	respBytes, err := callBrowserTool(hostname, "list_workspaces", map[string]interface{}{})
+func discoverWorkspaces(orgKey string) ([]WorkspaceInfo, error) {
+	respBytes, err := callBrowserTool(orgKey, "list_workspaces", map[string]interface{}{})
 	if err != nil {
 		return nil, err
 	}
@@ -752,20 +753,20 @@ func discoverWorkspaces(hostname string) ([]WorkspaceInfo, error) {
 }
 
 // Forward a tool call to a specific organization and wait for response
-func forwardToOrg(hostname string, req *JSONRPCRequest) (json.RawMessage, error) {
-	return forwardToOrgWithTimeout(hostname, req, 30*time.Second)
+func forwardToOrg(orgKey string, req *JSONRPCRequest) (json.RawMessage, error) {
+	return forwardToOrgWithTimeout(orgKey, req, 30*time.Second)
 }
 
-// Get connected organization hostnames
+// Get connected organization keys (full URLs like "acme.thymer.com")
 func getConnectedOrgs() []string {
 	bridge.mu.RLock()
 	defer bridge.mu.RUnlock()
 
-	hostnames := make([]string, 0, len(bridge.orgs))
-	for hostname := range bridge.orgs {
-		hostnames = append(hostnames, hostname)
+	keys := make([]string, 0, len(bridge.orgs))
+	for key := range bridge.orgs {
+		keys = append(keys, key)
 	}
-	return hostnames
+	return keys
 }
 
 // Get connected organization details
@@ -786,6 +787,8 @@ func getConnectedOrgDetails() []map[string]string {
 
 // resolveTargetOrg picks the right organization for a tool call.
 // When multiple orgs are connected, it can auto-resolve from a workspace GUID.
+// The organization parameter can be a full URL (e.g. "acme.thymer.com") or a short
+// hostname (e.g. "acme"), but short hostnames must be unambiguous.
 func resolveTargetOrg(orgParam interface{}, workspaceParam interface{}) (string, error) {
 	orgs := getConnectedOrgs()
 
@@ -795,13 +798,32 @@ func resolveTargetOrg(orgParam interface{}, workspaceParam interface{}) (string,
 
 	if orgParam != nil {
 		if orgStr, ok := orgParam.(string); ok && orgStr != "" {
+			// Try exact match on full URL first
 			bridge.mu.RLock()
 			_, exists := bridge.orgs[orgStr]
 			bridge.mu.RUnlock()
-			if !exists {
-				return "", fmt.Errorf("organization '%s' is not connected. Connected organizations: %v", orgStr, orgs)
+			if exists {
+				return orgStr, nil
 			}
-			return orgStr, nil
+
+			// Try matching by short hostname (e.g. "acme" matches "acme.thymer.com")
+			var matches []string
+			bridge.mu.RLock()
+			for key, org := range bridge.orgs {
+				if org.Hostname == orgStr {
+					matches = append(matches, key)
+				}
+			}
+			bridge.mu.RUnlock()
+
+			if len(matches) == 1 {
+				return matches[0], nil
+			}
+			if len(matches) > 1 {
+				return "", fmt.Errorf("'%s' is ambiguous, multiple organizations match: %v. Use the full URL instead", orgStr, matches)
+			}
+
+			return "", fmt.Errorf("organization '%s' is not connected. Connected organizations: %v", orgStr, orgs)
 		}
 	}
 
@@ -819,11 +841,11 @@ func resolveTargetOrg(orgParam interface{}, workspaceParam interface{}) (string,
 		}
 	}
 
-	return "", fmt.Errorf("multiple organizations are connected: %v. Please specify which one using the 'organization' parameter", orgs)
+	return "", fmt.Errorf("multiple organizations are connected: %v. Specify a workspace with --workspace / -w (or 'use workspace <name>') to auto-resolve", orgs)
 }
 
 // resolveOrgFromWorkspace queries all connected orgs for their workspace lists
-// and returns the org hostname that owns the given workspace GUID or name.
+// and returns the org key (full URL) that owns the given workspace GUID or name.
 func resolveOrgFromWorkspace(workspace string) string {
 	orgs := getConnectedOrgs()
 	if len(orgs) <= 1 {
@@ -1137,7 +1159,7 @@ func handleBroadcastToolCall(params ToolCallParams) (*ToolCallResult, error) {
 			}
 			continue
 		}
-		// Inject organization hostname into each workspace entry
+		// Inject organization URL into each workspace entry
 		for _, wsRaw := range data.Workspaces {
 			var wsMap map[string]interface{}
 			if json.Unmarshal(wsRaw, &wsMap) == nil {
@@ -1300,25 +1322,25 @@ func handleToolsList(w http.ResponseWriter, req *JSONRPCRequest) {
 	}
 
 	bridge.mu.RLock()
-	orgs := make([]string, 0, len(bridge.orgs))
-	for hostname := range bridge.orgs {
-		orgs = append(orgs, hostname)
+	orgKeys := make([]string, 0, len(bridge.orgs))
+	for key := range bridge.orgs {
+		orgKeys = append(orgKeys, key)
 	}
 	bridge.mu.RUnlock()
 
-	for _, hostname := range orgs {
+	for _, orgKey := range orgKeys {
 		forwardReq := &JSONRPCRequest{
 			JSONRPC: "2.0",
 			Method:  "tools/list",
 		}
-		respBytes, err := forwardToOrg(hostname, forwardReq)
+		respBytes, err := forwardToOrg(orgKey, forwardReq)
 		if err == nil {
 			var resp JSONRPCResponse
 			if json.Unmarshal(respBytes, &resp) == nil && resp.Result != nil {
 				var browserTools ToolsListResult
 				if json.Unmarshal(resp.Result, &browserTools) == nil {
 					if verbose {
-						log.Printf("[TOOLS LIST] Got %d tools from %s (%d bytes)", len(browserTools.Tools), hostname, len(respBytes))
+						log.Printf("[TOOLS LIST] Got %d tools from %s (%d bytes)", len(browserTools.Tools), orgKey, len(respBytes))
 					}
 					for i := range browserTools.Tools {
 						tool := &browserTools.Tools[i]
@@ -1327,15 +1349,15 @@ func handleToolsList(w http.ResponseWriter, req *JSONRPCRequest) {
 						}
 						tool.InputSchema.Properties["organization"] = map[string]interface{}{
 							"type":        "string",
-							"description": fmt.Sprintf("Target organization hostname. Connected: %v. Required if multiple orgs connected.", orgs),
+							"description": fmt.Sprintf("Target organization (full URL or short hostname). Connected: %v. Required if multiple orgs connected.", orgKeys),
 						}
-						tool.Description = fmt.Sprintf("[%s] %s", hostname, tool.Description)
+						tool.Description = fmt.Sprintf("[%s] %s", orgKey, tool.Description)
 					}
 					tools = append(tools, browserTools.Tools...)
 				}
 			}
 		} else if verbose {
-			log.Printf("[TOOLS LIST] Error getting tools from %s: %v", hostname, err)
+			log.Printf("[TOOLS LIST] Error getting tools from %s: %v", orgKey, err)
 		}
 	}
 

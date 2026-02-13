@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -153,15 +154,60 @@ var useWorkspaceCmd = &cobra.Command{
 	Short: "Set the default workspace",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		input := args[0]
+
+		// Validate the workspace exists
+		text, err := callTool(bridgePort, "list_workspaces", map[string]interface{}{})
+		if err != nil {
+			printError("Cannot validate workspace: " + err.Error())
+			exitCLI()
+		}
+
+		var result struct {
+			Workspaces []struct {
+				GUID string `json:"guid"`
+				Name string `json:"name"`
+			} `json:"workspaces"`
+		}
+		if err := json.Unmarshal([]byte(text), &result); err != nil {
+			printError("Failed to parse workspaces")
+			exitCLI()
+		}
+
+		// Match by GUID or name (case-insensitive)
+		var matched string
+		var matchedName string
+		for _, ws := range result.Workspaces {
+			if ws.GUID == input {
+				matched = ws.GUID
+				matchedName = ws.Name
+				break
+			}
+			if strings.EqualFold(ws.Name, input) {
+				matched = ws.GUID
+				matchedName = ws.Name
+				break
+			}
+		}
+		if matched == "" {
+			printError(fmt.Sprintf("Workspace '%s' not found. Available workspaces:", input))
+			fmt.Println()
+			for _, ws := range result.Workspaces {
+				fmt.Printf("  %s  %s\n", styleGUID.Render(ws.GUID), ws.Name)
+			}
+			fmt.Println()
+			exitCLI()
+		}
+
 		ctx := loadContext()
-		ctx.Workspace = args[0]
+		ctx.Workspace = matched
 		// Clear collection when switching workspace since it belongs to the old one
 		ctx.Collection = ""
 		if err := saveContext(ctx); err != nil {
 			printError("Failed to save context: " + err.Error())
 			exitCLI()
 		}
-		printOK(fmt.Sprintf("Workspace set to %s", styleName.Render(args[0])))
+		printOK(fmt.Sprintf("Workspace set to %s", styleName.Render(matchedName)))
 		fmt.Println()
 	},
 }
@@ -171,13 +217,61 @@ var useCollectionCmd = &cobra.Command{
 	Short: "Set the default collection",
 	Args:  cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
+		input := args[0]
+		ws := resolveWorkspace()
+
+		// Validate the collection exists in the current workspace
+		text, err := callTool(bridgePort, "list_collections", map[string]interface{}{
+			"workspace": ws,
+		})
+		if err != nil {
+			printError("Cannot validate collection: " + err.Error())
+			exitCLI()
+		}
+
+		var result struct {
+			Collections []struct {
+				GUID string `json:"guid"`
+				Name string `json:"name"`
+			} `json:"collections"`
+		}
+		if err := json.Unmarshal([]byte(text), &result); err != nil {
+			printError("Failed to parse collections")
+			exitCLI()
+		}
+
+		// Match by GUID or name (case-insensitive)
+		var matched string
+		var matchedName string
+		for _, col := range result.Collections {
+			if col.GUID == input {
+				matched = col.GUID
+				matchedName = col.Name
+				break
+			}
+			if strings.EqualFold(col.Name, input) {
+				matched = col.GUID
+				matchedName = col.Name
+				break
+			}
+		}
+		if matched == "" {
+			printError(fmt.Sprintf("Collection '%s' not found. Available collections:", input))
+			fmt.Println()
+			for _, col := range result.Collections {
+				fmt.Printf("  %s  %s\n", styleGUID.Render(col.GUID), col.Name)
+			}
+			fmt.Println()
+			exitCLI()
+		}
+
 		ctx := loadContext()
-		ctx.Collection = args[0]
+		ctx.Collection = matched
 		if err := saveContext(ctx); err != nil {
 			printError("Failed to save context: " + err.Error())
 			exitCLI()
 		}
-		printOK(fmt.Sprintf("Collection set to %s", styleName.Render(args[0])))
+		printOK(fmt.Sprintf("Collection set to %s", styleName.Render(matchedName)))
 		fmt.Println()
 	},
 }

@@ -109,7 +109,7 @@ type OrgConnection struct {
 // Bridge manages WebSocket connections between MCP clients and browser organizations
 type Bridge struct {
 	mu           sync.RWMutex
-	orgs         map[string]*OrgConnection // hostname -> connection
+	orgs         map[string]*OrgConnection // fullUrl (e.g. "acme.thymer.com") -> connection
 	pendingCalls map[int]chan json.RawMessage
 	nextCallID   int
 	initialized  bool

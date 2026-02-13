@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/chzyer/readline"
+	"github.com/ergochat/readline"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -21,14 +21,14 @@ var inREPL bool
 
 // buildCompleter creates a readline completer from the cobra command tree
 func buildCompleter() *readline.PrefixCompleter {
-	var items []readline.PrefixCompleterInterface
+	var items []*readline.PrefixCompleter
 
 	for _, cmd := range rootCmd.Commands() {
 		if cmd.Hidden || cmd.Name() == "mcp" || cmd.Name() == "help" || cmd.Name() == "version" {
 			continue
 		}
 		if cmd.HasSubCommands() {
-			var subItems []readline.PrefixCompleterInterface
+			var subItems []*readline.PrefixCompleter
 			for _, sub := range cmd.Commands() {
 				if !sub.Hidden {
 					subItems = append(subItems, readline.PcItem(sub.Name()))
@@ -79,7 +79,7 @@ func replPrompt() string {
 // Failed lookups are not cached, so they retry on the next prompt render.
 var promptNameCache = map[string]string{}
 
-// resolveNameForPrompt tries to resolve a GUID to a human-readable name via the server.
+// resolveNameForPrompt tries to resolve a GUID to a human-readable name via the bridge/server.
 // If the value doesn't look like a GUID or resolution fails, returns the original value.
 func resolveNameForPrompt(value string, kind string) string {
 	if !looksLikeGUID(value) {
@@ -224,7 +224,7 @@ func runREPL() {
 		os.MkdirAll(filepath.Dir(histPath), 0755)
 	}
 
-	rl, err := readline.NewEx(&readline.Config{
+	rl, err := readline.NewFromConfig(&readline.Config{
 		Prompt:            replPrompt(),
 		HistoryFile:       histPath,
 		AutoComplete:      buildCompleter(),
