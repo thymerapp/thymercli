@@ -1300,7 +1300,7 @@ func handleInitialize(w http.ResponseWriter, req *JSONRPCRequest) {
 			Name:    "thymercli",
 			Version: fullVersion(),
 		},
-		Instructions: "Thymer MCP Server - Connect your AI agent to Thymer for task management. Multiple Thymer organizations can be connected simultaneously. Use list_connected_organizations to see what's available.",
+		Instructions: "Thymer MCP Server - Connect your AI agent to Thymer for task management. Multiple Thymer organizations can be connected simultaneously. Use list_connected_organizations to see what's available. Call data_help to get a reference of all data types used by the MCP tools.",
 	}
 
 	resultBytes, _ := json.Marshal(result)
