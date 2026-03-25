@@ -138,29 +138,55 @@ type ListWorkspacesResult struct {
 	} `json:"workspaces"`
 }
 
+// RenameEntry represents a from→to rename pair for files or directories
+type RenameEntry struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
 // ExportResult matches the JSON structure returned by _internal_export_workspace_markdown
 type ExportResult struct {
-	WorkspaceGUID string       `json:"workspace_guid"`
-	TotalRecords  int          `json:"total_records"`
-	UpdatedFiles  int          `json:"updated_files"`
-	TrashedGuids  int          `json:"trashed_guids"`
-	Files         []ExportFile `json:"files"`
-	Trash         []string     `json:"trash"`
+	WorkspaceGUID        string        `json:"workspace_guid"`
+	WorkspaceDir         string        `json:"workspace_dir"`
+	TotalRecords         int           `json:"total_records"`
+	UpdatedFiles         int           `json:"updated_files"`
+	TrashedGuids         int           `json:"trashed_guids"`
+	Files                []ExportFile  `json:"files"`
+	Trash                []string      `json:"trash"`
+	RenameFiles          []RenameEntry `json:"rename_files"`
+	RenameCollectionDirs []RenameEntry `json:"rename_collection_dirs"`
+	CollectionDirs       []string      `json:"collection_dirs"`
+	BlobRefs             []BlobRef     `json:"blob_refs"`
 }
 
 type ExportFile struct {
 	GUID           string `json:"guid"`
 	Filename       string `json:"filename"`
+	CollectionDir  string `json:"collectionDir"`
 	Content        string `json:"content"`
 	Modified       int64  `json:"modified"`
 	CollectionGUID string `json:"collection_guid"`
+}
+
+type BlobRef struct {
+	GUID      string `json:"guid"`
+	Filename  string `json:"filename"`
+	LocalPath string `json:"local_path"`
+}
+
+// KnownFile tracks the last-synced state of a record's markdown file
+type KnownFile struct {
+	Modified      int64  `json:"modified"`
+	Filename      string `json:"filename"`
+	CollectionDir string `json:"collection_dir"`
 }
 
 // FileSyncer manages incremental markdown export to a local directory
 type FileSyncer struct {
 	mu         sync.Mutex
 	dir        string
-	knownFiles map[string]map[string]int64 // workspace_guid -> (record_guid -> last modified timestamp)
-	syncMu     sync.Mutex                  // prevents concurrent sync runs
-	triggerCh  chan chan error              // channel to trigger an immediate sync; sends result back
+	knownFiles map[string]map[string]KnownFile // workspace_guid -> (record_guid -> known file state)
+	knownBlobs map[string]map[string]bool       // workspace_guid -> set of blob GUIDs on disk
+	syncMu     sync.Mutex                       // prevents concurrent sync runs
+	triggerCh  chan chan error                   // channel to trigger an immediate sync; sends result back
 }

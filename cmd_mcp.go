@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,7 +127,7 @@ func runMCPServer() {
 		fmt.Println(styleCount.Render(fmt.Sprintf("  Internal WebSocket  ws://127.0.0.1:%d/ws", wsPort)))
 		if fileSyncer != nil {
 			fmt.Println(styleLabel.Render("  Markdown    ") + styleValue.Render(fmt.Sprintf("%s (every %ds)", fileSyncer.dir, syncIntervalSec)))
-			fmt.Println(styleCount.Render("  Markdown mirror is experimental. Some features like file attachments are not yet included yet."))
+			fmt.Println(styleCount.Render("  Markdown mirror includes file attachments and images in the files/ subdirectory."))
 		}
 		fmt.Println()
 	}
@@ -152,7 +154,8 @@ func runMCPServer() {
 func newFileSyncer(dir string) *FileSyncer {
 	return &FileSyncer{
 		dir:        dir,
-		knownFiles: make(map[string]map[string]int64),
+		knownFiles: make(map[string]map[string]KnownFile),
+		knownBlobs: make(map[string]map[string]bool),
 		triggerCh:  make(chan chan error, 1),
 	}
 }
@@ -165,8 +168,10 @@ func (fs *FileSyncer) initDir() error {
 	return nil
 }
 
-// Scan existing workspace subdirectories to rebuild the knownFiles map on startup.
-// Parses YAML frontmatter for guid and uses file modification time.
+// Scan existing workspace subdirectories to rebuild the knownFiles and knownBlobs
+// maps on startup. Scans collection subdirectories for markdown files, parses
+// YAML frontmatter for guid, and uses file modification time.
+// Also scans the files/ subdirectory for existing blobs.
 // The workspace GUID is extracted from the directory name (format: Name-GUID).
 func (fs *FileSyncer) scanExistingFiles() {
 	topEntries, err := os.ReadDir(fs.dir)
@@ -174,27 +179,69 @@ func (fs *FileSyncer) scanExistingFiles() {
 		log.Printf("[mdmirror] Failed to read sync directory: %v", err)
 		return
 	}
-	count := 0
+	mdCount := 0
+	blobCount := 0
 	for _, topEntry := range topEntries {
 		if !topEntry.IsDir() {
 			continue
 		}
 		dirName := topEntry.Name()
-		// Extract workspace GUID from directory name (format: Name-GUID)
 		wsGuid := extractWorkspaceGuidFromDirName(dirName)
 		if wsGuid == "" {
 			continue
 		}
 		wsDir := filepath.Join(fs.dir, dirName)
-		entries, err := os.ReadDir(wsDir)
+
+		// Scan collection subdirectories for markdown files
+		wsEntries, err := os.ReadDir(wsDir)
 		if err != nil {
 			continue
 		}
-		for _, entry := range entries {
-			if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
+		for _, wsEntry := range wsEntries {
+			if !wsEntry.IsDir() || wsEntry.Name() == "files" || wsEntry.Name() == "trashed" {
 				continue
 			}
-			fullPath := filepath.Join(wsDir, entry.Name())
+			collDirName := wsEntry.Name()
+			collDir := filepath.Join(wsDir, collDirName)
+			entries, err := os.ReadDir(collDir)
+			if err != nil {
+				continue
+			}
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
+				continue // Only scan .md files for GUID extraction
+			}
+			fullPath := filepath.Join(collDir, entry.Name())
+			data, err := os.ReadFile(fullPath)
+				if err != nil {
+					continue
+				}
+				guid := extractGuidFromFrontmatter(string(data))
+				if guid == "" {
+					continue
+				}
+				info, err := entry.Info()
+				if err != nil {
+					continue
+				}
+				if fs.knownFiles[wsGuid] == nil {
+					fs.knownFiles[wsGuid] = make(map[string]KnownFile)
+				}
+				fs.knownFiles[wsGuid][guid] = KnownFile{
+					Modified:      info.ModTime().Unix(),
+					Filename:      entry.Name(),
+					CollectionDir: collDirName,
+				}
+				mdCount++
+			}
+		}
+
+		// Also scan flat .md files in wsDir for backward compat
+		for _, wsEntry := range wsEntries {
+			if wsEntry.IsDir() || filepath.Ext(wsEntry.Name()) != ".md" {
+				continue
+			}
+			fullPath := filepath.Join(wsDir, wsEntry.Name())
 			data, err := os.ReadFile(fullPath)
 			if err != nil {
 				continue
@@ -203,20 +250,58 @@ func (fs *FileSyncer) scanExistingFiles() {
 			if guid == "" {
 				continue
 			}
-			info, err := entry.Info()
+			info, err := wsEntry.Info()
 			if err != nil {
 				continue
 			}
 			if fs.knownFiles[wsGuid] == nil {
-				fs.knownFiles[wsGuid] = make(map[string]int64)
+				fs.knownFiles[wsGuid] = make(map[string]KnownFile)
 			}
-			fs.knownFiles[wsGuid][guid] = info.ModTime().Unix()
-			count++
+			fs.knownFiles[wsGuid][guid] = KnownFile{
+				Modified: info.ModTime().Unix(),
+				Filename: wsEntry.Name(),
+			}
+			mdCount++
+		}
+
+		// Scan files/ subdirectory for existing blobs
+		filesDir := filepath.Join(wsDir, "files")
+		blobEntries, err := os.ReadDir(filesDir)
+		if err != nil {
+			continue
+		}
+		for _, blobEntry := range blobEntries {
+			if blobEntry.IsDir() {
+				continue
+			}
+			blobGuid := extractBlobGuidFromFilename(blobEntry.Name())
+			if blobGuid == "" {
+				continue
+			}
+			if fs.knownBlobs[wsGuid] == nil {
+				fs.knownBlobs[wsGuid] = make(map[string]bool)
+			}
+			fs.knownBlobs[wsGuid][blobGuid] = true
+			blobCount++
 		}
 	}
-	if count > 0 {
-		log.Printf("[mdmirror] Found %d existing markdown files across workspace directories", count)
+	if mdCount > 0 || blobCount > 0 {
+		log.Printf("[mdmirror] Found %d existing markdown files and %d blob files across workspace directories", mdCount, blobCount)
 	}
+}
+
+// extractBlobGuidFromFilename extracts the GUID from a blob filename.
+// Blob filenames follow the pattern: name-GUID.ext
+// GUIDs in Thymer don't contain hyphens, so the last hyphen-separated segment
+// before the extension is the GUID.
+func extractBlobGuidFromFilename(filename string) string {
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filename, ext)
+	idx := strings.LastIndex(base, "-")
+	if idx < 0 || idx == len(base)-1 {
+		return ""
+	}
+	return base[idx+1:]
 }
 
 // Extract workspace GUID from directory name. The format is "Name-GUID" where
@@ -294,24 +379,25 @@ func (fs *FileSyncer) sync(orgKey string) error {
 	return nil
 }
 
-// Sync a single workspace into its own subdirectory under the sync root
+// Sync a single workspace into its own subdirectory under the sync root.
+// Uses the JS-generated workspace directory name for consistency with the
+// desktop mirror, and applies isPathWithinDir as a safety check.
 func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
-	wsDirName := workspaceDirName(ws.Name, ws.GUID)
-	wsDir := filepath.Join(fs.dir, wsDirName)
-	if !isPathWithinDir(fs.dir, wsDir) {
-		return fmt.Errorf("workspace directory name resolves outside sync dir: %s", wsDirName)
-	}
-
 	fs.mu.Lock()
 	wsKnown := fs.knownFiles[ws.GUID]
 	knownCopy := make(map[string]interface{})
 	for k, v := range wsKnown {
-		knownCopy[k] = v
+		knownCopy[k] = map[string]interface{}{
+			"modified":       v.Modified,
+			"filename":       v.Filename,
+			"collection_dir": v.CollectionDir,
+		}
 	}
+	wsBlobSet := fs.knownBlobs[ws.GUID]
 	fs.mu.Unlock()
 
 	if verbose {
-		log.Printf("[mdmirror] Syncing workspace %s (%s) → %s/ (%d known files)", ws.Name, ws.GUID, wsDirName, len(knownCopy))
+		log.Printf("[mdmirror] Syncing workspace %s (%s) (%d known files)", ws.Name, ws.GUID, len(knownCopy))
 	}
 
 	respBytes, err := callBrowserTool(orgKey, "_internal_export_workspace_markdown", map[string]interface{}{
@@ -327,8 +413,6 @@ func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
 		return err
 	}
 
-	// The workspace may not be active in any tab - this is expected.
-	// The user can open multiple tabs to sync multiple workspaces.
 	if strings.Contains(text, "Workspace not active") {
 		if verbose {
 			log.Printf("[mdmirror] Workspace %s (%s) not active in any tab, skipping", ws.Name, ws.GUID)
@@ -341,7 +425,19 @@ func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
 		return fmt.Errorf("failed to parse export data: %v", err)
 	}
 
-	// Only create directories after confirming we have access to the workspace
+	wsDirName := exportResult.WorkspaceDir
+	if wsDirName == "" {
+		wsDirName = workspaceDirName(ws.Name, ws.GUID)
+	}
+	if !isValidFilename(wsDirName) {
+		return fmt.Errorf("workspace directory name failed validation: %s", wsDirName)
+	}
+
+	wsDir := filepath.Join(fs.dir, wsDirName)
+	if !isPathWithinDir(fs.dir, wsDir) {
+		return fmt.Errorf("workspace directory name resolves outside sync dir: %s", wsDirName)
+	}
+
 	if err := os.MkdirAll(wsDir, 0755); err != nil {
 		return fmt.Errorf("failed to create workspace directory %s: %v", wsDirName, err)
 	}
@@ -350,12 +446,102 @@ func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
 		return fmt.Errorf("failed to create trashed directory for %s: %v", wsDirName, err)
 	}
 
-	// Write updated files to the workspace directory
+	// Rename collection directories (moves all files inside) — do before creating/writing
+	renamed := 0
+	for _, r := range exportResult.RenameCollectionDirs {
+		if !isValidFilename(r.From) || !isValidFilename(r.To) {
+			continue
+		}
+		srcPath := filepath.Join(wsDir, r.From)
+		dstPath := filepath.Join(wsDir, r.To)
+		if !isPathWithinDir(wsDir, srcPath) || !isPathWithinDir(wsDir, dstPath) {
+			log.Printf("[mdmirror] Skipping dir rename with unsafe path: %s → %s", r.From, r.To)
+			continue
+		}
+		if err := os.Rename(srcPath, dstPath); err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[mdmirror] Failed to rename dir %s → %s: %v", r.From, r.To, err)
+			}
+			continue
+		}
+		if verbose {
+			log.Printf("[mdmirror]   renamed dir %s/%s → %s", wsDirName, r.From, r.To)
+		}
+		renamed++
+	}
+
+	// Rename individual files (within already-renamed dirs)
+	for _, r := range exportResult.RenameFiles {
+		if !isAllowedExtension(r.From) || !isAllowedExtension(r.To) {
+			continue
+		}
+		fromParts := strings.SplitN(r.From, "/", 2)
+		toParts := strings.SplitN(r.To, "/", 2)
+		if len(fromParts) != 2 || len(toParts) != 2 {
+			continue
+		}
+		if !isValidFilename(fromParts[0]) || !isValidFilename(fromParts[1]) {
+			continue
+		}
+		if !isValidFilename(toParts[0]) || !isValidFilename(toParts[1]) {
+			continue
+		}
+		srcPath := filepath.Join(wsDir, fromParts[0], fromParts[1])
+		dstPath := filepath.Join(wsDir, toParts[0], toParts[1])
+		if !isPathWithinDir(wsDir, srcPath) || !isPathWithinDir(wsDir, dstPath) {
+			log.Printf("[mdmirror] Skipping file rename with unsafe path: %s → %s", r.From, r.To)
+			continue
+		}
+		os.MkdirAll(filepath.Join(wsDir, toParts[0]), 0755)
+		if err := os.Rename(srcPath, dstPath); err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("[mdmirror] Failed to rename file %s → %s: %v", r.From, r.To, err)
+			}
+			continue
+		}
+		if verbose {
+			log.Printf("[mdmirror]   renamed file %s/%s → %s", wsDirName, r.From, r.To)
+		}
+		renamed++
+	}
+
+	// Create collection subdirectories (after renames, before writes)
+	for _, collDir := range exportResult.CollectionDirs {
+		if !isValidFilename(collDir) {
+			continue
+		}
+		collPath := filepath.Join(wsDir, collDir)
+		if !isPathWithinDir(wsDir, collPath) {
+			continue
+		}
+		if err := os.MkdirAll(collPath, 0755); err != nil {
+			log.Printf("[mdmirror] Failed to create collection directory %s: %v", collDir, err)
+		}
+	}
+
+	// Write updated files into collection subdirectories
 	written := 0
 	for _, file := range exportResult.Files {
-		filePath := filepath.Join(wsDir, file.Filename)
-		if !isPathWithinDir(wsDir, filePath) {
-			log.Printf("[mdmirror] Skipping file with unsafe path: %s", file.Filename)
+		if file.CollectionDir == "" {
+			log.Printf("[mdmirror] Skipping file with no collection dir: %s", file.Filename)
+			continue
+		}
+		if !isValidFilename(file.Filename) {
+			log.Printf("[mdmirror] Skipping file with invalid filename: %s", file.Filename)
+			continue
+		}
+		if !isValidFilename(file.CollectionDir) {
+			log.Printf("[mdmirror] Skipping file with invalid collection dir: %s", file.CollectionDir)
+			continue
+		}
+		targetDir := filepath.Join(wsDir, file.CollectionDir)
+		if !isPathWithinDir(wsDir, targetDir) {
+			continue
+		}
+		os.MkdirAll(targetDir, 0755)
+		filePath := filepath.Join(targetDir, file.Filename)
+		if !isPathWithinDir(targetDir, filePath) {
+			log.Printf("[mdmirror] Skipping file with unsafe path: %s/%s", file.CollectionDir, file.Filename)
 			continue
 		}
 		if err := os.WriteFile(filePath, []byte(file.Content), 0644); err != nil {
@@ -363,41 +549,72 @@ func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
 			continue
 		}
 		if verbose {
-			log.Printf("[mdmirror]   wrote %s/%s", wsDirName, file.Filename)
+			relPath := file.Filename
+			if file.CollectionDir != "" {
+				relPath = file.CollectionDir + "/" + file.Filename
+			}
+			log.Printf("[mdmirror]   wrote %s/%s", wsDirName, relPath)
 		}
 		fs.mu.Lock()
 		if fs.knownFiles[ws.GUID] == nil {
-			fs.knownFiles[ws.GUID] = make(map[string]int64)
+			fs.knownFiles[ws.GUID] = make(map[string]KnownFile)
 		}
-		fs.knownFiles[ws.GUID][file.GUID] = file.Modified
+		fs.knownFiles[ws.GUID][file.GUID] = KnownFile{
+			Modified:      file.Modified,
+			Filename:      file.Filename,
+			CollectionDir: file.CollectionDir,
+		}
 		fs.mu.Unlock()
 		written++
 	}
 
-	// Move trashed files to the trashed/ subdirectory
+	// Move trashed record files to trashed/
 	trashed := 0
 	for _, guid := range exportResult.Trash {
-		filename := findFileByGuidInDir(wsDir, guid)
-		if filename == "" {
-			fs.mu.Lock()
-			if fs.knownFiles[ws.GUID] != nil {
-				delete(fs.knownFiles[ws.GUID], guid)
+		fs.mu.Lock()
+		known, hasKnown := fs.knownFiles[ws.GUID][guid]
+		fs.mu.Unlock()
+
+		var srcPath string
+		var basename string
+		if hasKnown && known.Filename != "" {
+			if known.CollectionDir != "" {
+				srcPath = filepath.Join(wsDir, known.CollectionDir, known.Filename)
+			} else {
+				srcPath = filepath.Join(wsDir, known.Filename)
 			}
-			fs.mu.Unlock()
+			basename = known.Filename
+		} else {
+			// Fallback: scan collection subdirectories
+			found := findFileByGuidInCollections(wsDir, guid)
+			if found == "" {
+				fs.mu.Lock()
+				if fs.knownFiles[ws.GUID] != nil {
+					delete(fs.knownFiles[ws.GUID], guid)
+				}
+				fs.mu.Unlock()
+				continue
+			}
+			srcPath = filepath.Join(wsDir, found)
+			basename = filepath.Base(found)
+		}
+
+		if !isAllowedExtension(basename) {
 			continue
 		}
-		srcPath := filepath.Join(wsDir, filename)
-		dstPath := filepath.Join(trashedDir, filename)
+		dstPath := filepath.Join(trashedDir, basename)
 		if !isPathWithinDir(wsDir, srcPath) || !isPathWithinDir(trashedDir, dstPath) {
-			log.Printf("[mdmirror] Skipping trash with unsafe path: %s", filename)
+			log.Printf("[mdmirror] Skipping trash with unsafe path: %s", basename)
 			continue
 		}
 		if err := os.Rename(srcPath, dstPath); err != nil {
-			log.Printf("[mdmirror] Failed to move %s to trashed: %v", filename, err)
+			if !os.IsNotExist(err) {
+				log.Printf("[mdmirror] Failed to move %s to trashed: %v", basename, err)
+			}
 			continue
 		}
 		if verbose {
-			log.Printf("[mdmirror]   trashed %s/%s", wsDirName, filename)
+			log.Printf("[mdmirror]   trashed %s/%s", wsDirName, basename)
 		}
 		fs.mu.Lock()
 		if fs.knownFiles[ws.GUID] != nil {
@@ -407,8 +624,100 @@ func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
 		trashed++
 	}
 
-	if written > 0 || trashed > 0 {
-		log.Printf("[mdmirror] %s: wrote %d files, trashed %d (%d total records)", ws.Name, written, trashed, exportResult.TotalRecords)
+	// Clean up collection directories that are no longer active.
+	// Safety: only remove if the directory contains no .md files (all records
+	// have been individually trashed out). This prevents data loss if the JS
+	// export returns an incomplete collectionDirs list due to a transient error.
+	currentCollDirs := make(map[string]bool)
+	for _, d := range exportResult.CollectionDirs {
+		currentCollDirs[d] = true
+	}
+	if entries, err := os.ReadDir(wsDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Name() == "files" || entry.Name() == "trashed" {
+				continue
+			}
+			if currentCollDirs[entry.Name()] {
+				continue
+			}
+			orphanDir := filepath.Join(wsDir, entry.Name())
+			if !isPathWithinDir(wsDir, orphanDir) {
+				continue
+			}
+			// Check if directory still has .md files — if so, don't remove
+			subEntries, err := os.ReadDir(orphanDir)
+			if err != nil {
+				continue
+			}
+			hasMdFiles := false
+			for _, sub := range subEntries {
+				if !sub.IsDir() && filepath.Ext(sub.Name()) == ".md" {
+					hasMdFiles = true
+					break
+				}
+			}
+			if hasMdFiles {
+				if verbose {
+					log.Printf("[mdmirror]   keeping orphan dir %s/%s (still has .md files)", wsDirName, entry.Name())
+				}
+				continue
+			}
+			if err := os.RemoveAll(orphanDir); err != nil {
+				log.Printf("[mdmirror] Failed to remove orphan dir %s: %v", entry.Name(), err)
+			} else if verbose {
+				log.Printf("[mdmirror]   removed orphan dir %s/%s", wsDirName, entry.Name())
+			}
+		}
+	}
+
+	// Download and write blobs referenced in the markdown
+	blobsWritten := 0
+	if len(exportResult.BlobRefs) > 0 {
+		filesDir := filepath.Join(wsDir, "files")
+		if err := os.MkdirAll(filesDir, 0755); err != nil {
+			log.Printf("[mdmirror] Failed to create files directory: %v", err)
+		} else {
+			for _, blob := range exportResult.BlobRefs {
+				if wsBlobSet != nil && wsBlobSet[blob.GUID] {
+					continue
+				}
+				if !isValidFilename(blob.Filename) {
+					log.Printf("[mdmirror] Skipping blob with invalid filename: %s", blob.Filename)
+					continue
+				}
+				blobPath := filepath.Join(filesDir, blob.Filename)
+				if !isPathWithinDir(filesDir, blobPath) {
+					log.Printf("[mdmirror] Skipping blob with unsafe path: %s", blob.Filename)
+					continue
+				}
+
+				data, err := downloadBlob(orgKey, ws.GUID, blob.GUID)
+				if err != nil {
+					log.Printf("[mdmirror] Failed to download blob %s: %v", blob.GUID, err)
+					continue
+				}
+				if err := os.WriteFile(blobPath, data, 0644); err != nil {
+					log.Printf("[mdmirror] Failed to write blob %s: %v", blob.Filename, err)
+					continue
+				}
+
+				fs.mu.Lock()
+				if fs.knownBlobs[ws.GUID] == nil {
+					fs.knownBlobs[ws.GUID] = make(map[string]bool)
+				}
+				fs.knownBlobs[ws.GUID][blob.GUID] = true
+				fs.mu.Unlock()
+
+				if verbose {
+					log.Printf("[mdmirror]   wrote blob %s/%s/%s", wsDirName, "files", blob.Filename)
+				}
+				blobsWritten++
+			}
+		}
+	}
+
+	if written > 0 || trashed > 0 || renamed > 0 || blobsWritten > 0 {
+		log.Printf("[mdmirror] %s: wrote %d files, trashed %d, renamed %d, blobs %d (%d total records)", ws.Name, written, trashed, renamed, blobsWritten, exportResult.TotalRecords)
 	} else if verbose {
 		log.Printf("[mdmirror] %s: no changes (%d total records)", ws.Name, exportResult.TotalRecords)
 	}
@@ -416,11 +725,82 @@ func (fs *FileSyncer) syncWorkspace(orgKey string, ws WorkspaceInfo) error {
 	return nil
 }
 
+// downloadBlob fetches blob data from the browser via the existing HTTP endpoint.
+func downloadBlob(orgKey string, workspace string, blobGuid string) ([]byte, error) {
+	downloadURL := fmt.Sprintf("http://127.0.0.1:%d/blob/download?workspace=%s&blob=%s",
+		bridgePort,
+		url.QueryEscape(workspace),
+		url.QueryEscape(blobGuid),
+	)
+	resp, err := http.Get(downloadURL)
+	if err != nil {
+		return nil, fmt.Errorf("HTTP request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
 // isPathWithinDir checks that a resolved file path is inside the expected directory.
 func isPathWithinDir(dir string, filePath string) bool {
 	cleanDir := filepath.Clean(dir) + string(filepath.Separator)
 	cleanPath := filepath.Clean(filePath)
 	return strings.HasPrefix(cleanPath, cleanDir)
+}
+
+// isValidFilename is a last-resort safety check for JS-generated filenames.
+// Rejects path traversal, absolute paths, non-printable characters, and
+// characters that are illegal on Windows/NTFS or problematic on Unix.
+func isValidFilename(name string) bool {
+	if name == "" {
+		return false
+	}
+	if strings.Contains(name, "..") {
+		return false
+	}
+	if strings.ContainsAny(name, "/\\") {
+		return false
+	}
+	if strings.HasPrefix(name, ".") {
+		return false
+	}
+	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return false
+	}
+	for _, c := range name {
+		if c < 32 {
+			return false
+		}
+		switch c {
+		case ':', '*', '?', '"', '<', '>', '|':
+			return false
+		}
+	}
+	// Reject Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+	base := name
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return false
+	}
+	return true
+}
+
+// isAllowedExtension checks if a filename has an extension that the mirror is allowed to write/rename.
+func isAllowedExtension(name string) bool {
+	ext := filepath.Ext(name)
+	switch ext {
+	case ".md", ".js", ".json", ".css":
+		return true
+	}
+	return false
 }
 
 // Find a file in a directory that contains the given guid in its frontmatter
@@ -440,6 +820,26 @@ func findFileByGuidInDir(dir string, guid string) string {
 		}
 		if extractGuidFromFrontmatter(string(data)) == guid {
 			return entry.Name()
+		}
+	}
+	return ""
+}
+
+// Find a file by GUID in collection subdirectories.
+// Returns relative path like "collectionDir/filename.md" or empty string.
+func findFileByGuidInCollections(wsDir string, guid string) string {
+	entries, err := os.ReadDir(wsDir)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == "files" || entry.Name() == "trashed" {
+			continue
+		}
+		collDir := filepath.Join(wsDir, entry.Name())
+		found := findFileByGuidInDir(collDir, guid)
+		if found != "" {
+			return entry.Name() + "/" + found
 		}
 	}
 	return ""
@@ -539,7 +939,7 @@ func workspaceDirName(name string, guid string) string {
 		safeGuid = "unknown"
 	}
 	if safeName == "" {
-		return safeGuid
+		safeName = "Untitled_Workspace"
 	}
 	return safeName + "-" + safeGuid
 }
@@ -943,9 +1343,8 @@ func getBuiltinTools() []Tool {
 		Description: "Trigger an immediate sync of workspace markdown files to disk and return the directory path. " +
 			"Use this to get READ-ONLY filesystem access to the workspace for grepping, searching, and reading files. " +
 			"Each workspace is exported as a directory of .md files with YAML frontmatter containing GUIDs and metadata. " +
+			"File attachments and images are exported to a files/ subdirectory and referenced from the markdown. " +
 			"IMPORTANT: The mirror is one-way (Thymer → disk), so only use for reading. Make changes to the workspace using the MCP tools instead. " +
-			"To modify workspace data, use the MCP tools (create_record, update_line, insert_markdown, etc.) instead. " +
-			"Note: this feature is experimental. Some features like file attachments are not yet included. " +
 			"Requires thymercli to be started with --markdown-mirror <directory>.",
 		InputSchema: InputSchema{
 			Type:                 "object",
@@ -991,7 +1390,7 @@ func handleBuiltinToolCall(name string, _ map[string]interface{}) (*ToolCallResu
 			}, true
 		}
 		return &ToolCallResult{
-			Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("Sync complete. Markdown files are at: %s\n\nEach workspace has its own subdirectory. Note, the markdown mirror is one-way (Thymer → disk), so only use for reading. Use MCP tools to make changes to the workspace. Note: this feature is experimental. Some features like file attachments are not yet included.", fileSyncer.dir)}},
+			Content: []ContentItem{{Type: "text", Text: fmt.Sprintf("Sync complete. Markdown files are at: %s\n\nEach workspace has its own subdirectory with .md files and a files/ subdirectory for attachments. The mirror is one-way (Thymer → disk), so only use for reading. Use MCP tools to make changes to the workspace.", fileSyncer.dir)}},
 		}, true
 	}
 
